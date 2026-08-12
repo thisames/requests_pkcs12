@@ -45,6 +45,9 @@ def _create_sslcontext(pkcs12_data, pkcs12_password_bytes, ssl_protocol):
     )
     _check_cert_not_after(cert)
     ssl_context = ssl.SSLContext(ssl_protocol)
+    ssl_context_no_verify = ssl.SSLContext(ssl_protocol)
+    ssl_context_no_verify.check_hostname = False
+    ssl_context_no_verify.verify_mode = ssl.CERT_NONE
     with tempfile.NamedTemporaryFile(delete=False) as c:
         try:
             tmp_pkcs12_password_bytes = secrets.token_bytes(128//8)
@@ -64,9 +67,10 @@ def _create_sslcontext(pkcs12_data, pkcs12_password_bytes, ssl_protocol):
             c.flush()
             c.close()
             ssl_context.load_cert_chain(c.name, password=tmp_pkcs12_password_bytes)
+            ssl_context_no_verify.load_cert_chain(c.name, password=tmp_pkcs12_password_bytes)
         finally:
             os.remove(c.name)
-    return ssl_context
+    return ssl_context, ssl_context_no_verify
 
 class Pkcs12Adapter(requests.adapters.HTTPAdapter):
 
@@ -94,7 +98,7 @@ class Pkcs12Adapter(requests.adapters.HTTPAdapter):
             ssl_protocol = default_ssl_protocol
         else:
             ssl_protocol = ssl_protocol_or_none
-        self.ssl_context = _create_sslcontext(pkcs12_data, pkcs12_password_bytes, ssl_protocol)
+        self.ssl_context, self.ssl_context_no_verify = _create_sslcontext(pkcs12_data, pkcs12_password_bytes, ssl_protocol)
         super(Pkcs12Adapter, self).__init__(*args, **kwargs)
 
     def init_poolmanager(self, *args, **kwargs):
@@ -107,23 +111,10 @@ class Pkcs12Adapter(requests.adapters.HTTPAdapter):
             kwargs['ssl_context'] = self.ssl_context
         return super(Pkcs12Adapter, self).proxy_manager_for(*args, **kwargs)
 
-    def cert_verify(self, conn, url, verify, cert):
-        check_hostname = self.ssl_context.check_hostname
-        try:
-            if verify is False:
-                self.ssl_context.check_hostname = False
-            return super(Pkcs12Adapter, self).cert_verify(conn, url, verify, cert)
-        finally:
-            self.ssl_context.check_hostname = check_hostname
-
-    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-        check_hostname = self.ssl_context.check_hostname
-        try:
-            if verify is False:
-                self.ssl_context.check_hostname = False
-            return super(Pkcs12Adapter, self).send(request, stream, timeout, verify, cert, proxies)
-        finally:
-            self.ssl_context.check_hostname = check_hostname
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super(Pkcs12Adapter, self).build_connection_pool_key_attributes(request, verify, cert)
+        pool_kwargs['ssl_context'] = self.ssl_context_no_verify if verify is False else self.ssl_context
+        return host_params, pool_kwargs
 
 def request(*args, **kwargs):
     pkcs12_data = kwargs.pop('pkcs12_data', None)
